@@ -1,282 +1,215 @@
-#!/usr/bin/env python3
-"""Rank likely Roblox breakouts for the Undervisited Radar contest.
-
-The program is file-based and offline. By default it reads ``input.json``
-from the working directory and writes ``output.json`` in the working
-directory. Optional positional arguments may override those paths.
-
-Input schema:
-    {"snapshot_date": "YYYY-MM-DD", "games": [{"id": ..., "name": ...,
-    "creator": ..., "visits": ..., "favorites": ..., "avg_session_min": ...,
-    "days_since_release": ..., "daily_visits": [14 integers]}]}
-
-Output schema:
-    {"ranked": ["g123", ...]}
-
-Only games with visits below 25,000 are eligible. At most 10 ids are
-returned. Output bytes are deterministic for the same input bytes.
-"""
-
-from __future__ import annotations
-
 import json
 import math
+import os
 import sys
-from dataclasses import dataclass
-from statistics import median
-from typing import Any
 
-MAX_VISITS = 25_000
-BREAKOUT_VISITS = 100_000
-HORIZON_DAYS = 30
-MAX_OUTPUT = 10
-SCORE_THRESHOLD = 0.62
+LIMIT = 25000
+TARGET = 100000
+HORIZON = 30
 
 
-@dataclass(frozen=True)
-class ScoredGame:
-    game_id: Any
-    score: float
-    projection_ratio: float
-    recent_daily: float
-    history_len: int
+def mean(xs):
+    return sum(xs) / len(xs) if xs else 0.0
 
 
-def parse_number(value: Any) -> float | None:
-    if isinstance(value, bool) or value is None:
+def median(xs):
+    if not xs:
+        return 0.0
+    ys = sorted(xs)
+    n = len(ys)
+    mid = n // 2
+    if n % 2:
+        return ys[mid]
+    return (ys[mid - 1] + ys[mid]) / 2.0
+
+
+def clip(x, lo, hi):
+    return lo if x < lo else hi if x > hi else x
+
+
+def log_slope(xs):
+    # Least-squares slope of log(x + 10) against day index.
+    n = len(xs)
+    if n < 2:
+        return 0.0
+    ys = [math.log(v + 10.0) for v in xs]
+    mx = (n - 1) / 2.0
+    my = mean(ys)
+    den = sum((i - mx) ** 2 for i in range(n))
+    if den == 0:
+        return 0.0
+    return sum((i - mx) * (ys[i] - my) for i in range(n)) / den
+
+
+def series_of(game):
+    d = game.get("daily_visits") or []
+    d = [max(0, int(v)) for v in d]
+    age = int(game.get("days_since_release") or len(d) or 1)
+    if 0 < age < len(d):
+        d = d[-age:]
+    return d
+
+
+def features(game):
+    d = series_of(game)
+    if not d:
         return None
-    if isinstance(value, (int, float)):
-        number = float(value)
+    n = len(d)
+    last3 = d[-3:]
+    last4 = d[-4:]
+    weights = list(range(1, len(last4) + 1))
+    level = sum(v * w for v, w in zip(last4, weights)) / sum(weights)
+    # Cap the level near the recent median so one huge day cannot set it.
+    level = min(level, 1.8 * median(last4) + 20.0)
+    recent = mean(last3)
+    mid = mean(d[-7:-3]) if n >= 7 else mean(d[:-3]) if n > 3 else mean(d)
+    first = mean(d[: max(1, n - 7)]) if n > 7 else mean(d[: max(1, n // 2)])
+    tail = d[-10:]
+    slope = log_slope(tail)
+    slope_recent = log_slope(d[-5:])
+    slope_prev = log_slope(d[-10:-5]) if n >= 10 else slope
+    accel = slope_recent - slope_prev
+    last7 = d[-7:]
+    total7 = sum(last7)
+    spike_share = (max(last7) / total7) if total7 > 0 else 0.0
+    last2 = mean(d[-2:])
+    peak = max(last7) if last7 else 0
+    fade = (last2 / peak) if peak > 0 else 0.0
+    sustained = (recent + 10.0) / (mid + 10.0)
+    growth = math.exp(clip(slope, -0.25, 0.35)) - 1.0
+    return {
+        "level": level,
+        "recent": recent,
+        "mid": mid,
+        "first": first,
+        "slope": slope,
+        "accel": accel,
+        "spike_share": spike_share,
+        "fade": fade,
+        "sustained": sustained,
+        "growth": growth,
+        "d": d,
+    }
+
+
+def platform_drift(games):
+    vals = []
+    for g in games:
+        d = series_of(g)
+        if len(d) >= 14:
+            vals.append(math.log((sum(d[-7:]) + 10.0) / (sum(d[:7]) + 10.0)))
+        elif len(d) >= 4:
+            h = len(d) // 2
+            vals.append(math.log((sum(d[h:]) + 10.0) / (sum(d[:h]) + 10.0)))
+    return median(vals)
+
+
+def project(game, f, fav_med, sess_med):
+    visits = int(game.get("visits") or 0)
+    fav_rate = (float(game.get("favorites") or 0) / visits) if visits > 0 else 0.0
+    sess = float(game.get("avg_session_min") or 0.0)
+    q = 1.0
+    if fav_med > 0 and fav_rate > 0:
+        q *= clip((fav_rate / fav_med) ** 0.18, 0.82, 1.22)
+    if sess_med > 0 and sess > 0:
+        q *= clip((sess / sess_med) ** 0.12, 0.88, 1.15)
+    q = clip(q, 0.75, 1.3)
+    persistence = clip(0.5 + 0.42 * q, 0.55, 1.0)
+    g = clip(f["growth"] * persistence, -0.12, 0.20)
+    # Sum of a geometric daily series over the next 30 days.
+    if abs(g) < 1e-9:
+        nxt = f["level"] * HORIZON
     else:
+        nxt = f["level"] * (1.0 + g) * ((1.0 + g) ** HORIZON - 1.0) / g
+    # A one-day spike or a fade after the peak should not project like growth.
+    if f["spike_share"] > 0.45:
+        nxt *= 0.55
+    if f["fade"] < 0.55:
+        nxt *= 0.6
+    return visits + nxt, q
+
+
+def rank_games(data):
+    games = data.get("games") or []
+    eligible = []
+    for g in games:
         try:
-            number = float(str(value).strip().replace(",", ""))
-        except ValueError:
-            return None
-    if not math.isfinite(number) or number < 0:
-        return None
-    return number
-
-
-def parse_daily_visits(value: Any) -> list[float]:
-    if not isinstance(value, list):
-        return []
-    values: list[float] = []
-    for item in value:
-        number = parse_number(item)
-        if number is not None:
-            values.append(number)
-    return values[-14:]
-
-
-def clip(value: float, low: float, high: float) -> float:
-    return max(low, min(high, value))
-
-
-def sigmoid(value: float) -> float:
-    if value >= 0:
-        return 1.0 / (1.0 + math.exp(-value))
-    exp_value = math.exp(value)
-    return exp_value / (1.0 + exp_value)
-
-
-def median_or_zero(values: list[float]) -> float:
-    return median(values) if values else 0.0
-
-
-def robust_log_slope(values: list[float]) -> float:
-    """Theil-Sen slope of log1p(daily visits) per day."""
-
-    if len(values) < 3:
-        return 0.0
-    slopes: list[float] = []
-    for i, y1 in enumerate(values):
-        log_y1 = math.log1p(y1)
-        for j in range(i + 1, len(values)):
-            slopes.append((math.log1p(values[j]) - log_y1) / (j - i))
-    return median(slopes) if slopes else 0.0
-
-
-def project_additional_visits(current_daily: float, daily_growth: float) -> float:
-    if current_daily <= 0:
-        return 0.0
-    if abs(daily_growth) < 1e-9:
-        return current_daily * HORIZON_DAYS
-    return current_daily * ((1.0 + daily_growth) ** HORIZON_DAYS - 1.0) / daily_growth
-
-
-def score_game(game: dict[str, Any]) -> ScoredGame | None:
-    game_id = game.get("id")
-    visits = parse_number(game.get("visits"))
-    if game_id is None or isinstance(game_id, bool) or visits is None or visits >= MAX_VISITS:
-        return None
-    if isinstance(game_id, float) and game_id.is_integer():
-        game_id = int(game_id)
-
-    favorites = parse_number(game.get("favorites")) or 0.0
-    session_minutes = parse_number(game.get("avg_session_min"))
-    days_since_release = parse_number(game.get("days_since_release"))
-    daily = parse_daily_visits(game.get("daily_visits"))
-    history_len = len(daily)
-
-    if history_len:
-        recent_daily = median_or_zero(daily[-7:])
-        last_three_daily = median_or_zero(daily[-3:])
-        current_daily = 0.6 * last_three_daily + 0.4 * recent_daily
-        if history_len >= 14:
-            baseline_daily = median_or_zero(daily[:7])
-        elif history_len >= 6:
-            baseline_daily = median_or_zero(daily[: max(1, history_len // 2)])
-        else:
-            baseline_daily = median_or_zero(daily)
-    else:
-        age_for_rate = max(days_since_release or 30.0, 7.0)
-        recent_daily = visits / age_for_rate
-        baseline_daily = recent_daily
-        current_daily = recent_daily
-
-    log_slope = robust_log_slope(daily)
-    if history_len >= 14:
-        acceleration = robust_log_slope(daily[7:]) - robust_log_slope(daily[:7])
-    elif history_len >= 8:
-        half = history_len // 2
-        acceleration = robust_log_slope(daily[half:]) - robust_log_slope(daily[:half])
-    else:
-        acceleration = 0.0
-
-    recent_ratio = (recent_daily + 1.0) / (baseline_daily + 1.0)
-    sustained_ratio = (median_or_zero(daily[-3:]) + 1.0) / (baseline_daily + 1.0) if history_len else 1.0
-
-    spike_penalty = 0.0
-    volatility_penalty = 0.0
-    if history_len >= 4:
-        window_sum = sum(daily)
-        spike_share = max(daily) / window_sum if window_sum > 0 else 0.0
-        spike_penalty += 0.25 * clip((spike_share - 0.35) / 0.30, 0.0, 1.0)
-
-        previous_median = median_or_zero(daily[-8:-1]) if history_len >= 3 else baseline_daily
-        last_spike_ratio = (daily[-1] + 1.0) / (previous_median + 1.0)
-        if last_spike_ratio > 4.0 and sustained_ratio < 1.8:
-            spike_penalty += 0.18 * clip((last_spike_ratio - 4.0) / 6.0, 0.0, 1.0)
-
-        log_diffs = [math.log1p(cur) - math.log1p(prev) for prev, cur in zip(daily, daily[1:])]
-        if log_diffs:
-            center = median(log_diffs)
-            mad = median([abs(diff - center) for diff in log_diffs])
-            robust_volatility = 1.4826 * mad
-            volatility_penalty = 0.20 * clip((robust_volatility - 0.45) / 0.55, 0.0, 1.0)
-
-    penalty_factor = clip(spike_penalty + volatility_penalty, 0.0, 0.45)
-    daily_growth = clip(math.exp(clip(log_slope, -0.20, 0.25)) - 1.0, -0.03, 0.20)
-    if penalty_factor > 0.15:
-        daily_growth = min(daily_growth, 0.03)
-    elif penalty_factor > 0.05:
-        daily_growth = min(daily_growth, 0.08)
-
-    projected_total = visits + project_additional_visits(current_daily, daily_growth)
-    projection_ratio = projected_total / BREAKOUT_VISITS
-
-    projection_score = sigmoid(math.log(max(projection_ratio, 1e-9)) / 0.35)
-    slope_score = sigmoid((log_slope - 0.03) / 0.04)
-    ratio_score = sigmoid((math.log(max(recent_ratio, 1e-9)) - math.log(1.5)) / 0.35)
-    acceleration_score = sigmoid(acceleration / 0.03)
-
-    favorite_ratio = favorites / visits if visits > 0 else 0.0
-    favorite_score = sigmoid((min(favorite_ratio, 0.30) - 0.03) / 0.03)
-    session_score = 0.45 if session_minutes is None else sigmoid((session_minutes - 8.0) / 6.0)
-    if days_since_release is None:
-        age_score = 0.50
-    else:
-        age_score = clip(math.exp(-days_since_release / 150.0), 0.05, 1.0)
-
-    score = (
-        0.32 * projection_score
-        + 0.21 * slope_score
-        + 0.16 * ratio_score
-        + 0.10 * acceleration_score
-        + 0.10 * favorite_score
-        + 0.07 * session_score
-        + 0.04 * age_score
-    )
-    if log_slope >= 0.12 and recent_ratio >= 2.5 and sustained_ratio >= 2.0 and recent_daily >= 20:
-        score += 0.06
-    score -= penalty_factor
-
-    if history_len < 3:
-        strong_static_signal = projection_ratio >= 1.3 and favorite_score >= 0.70 and session_score >= 0.60
-        score = min(score, 0.72 if strong_static_signal else 0.60)
-
-    return ScoredGame(
-        game_id=game_id,
-        score=clip(score, 0.0, 1.0),
-        projection_ratio=projection_ratio,
-        recent_daily=recent_daily,
-        history_len=history_len,
-    )
-
-
-def has_breakout_evidence(game: ScoredGame) -> bool:
-    if game.score < SCORE_THRESHOLD:
-        return False
-    if game.projection_ratio >= 0.85:
-        return game.history_len >= 5 or game.projection_ratio >= 1.2
-    return game.score >= 0.78 and game.history_len >= 7
-
-
-def rank_games(games: list[dict[str, Any]]) -> list[Any]:
-    scored: list[ScoredGame] = []
-    for game in games:
-        if isinstance(game, dict):
-            result = score_game(game)
-            if result is not None:
-                scored.append(result)
-
-    candidates = [game for game in scored if has_breakout_evidence(game)]
-    candidates.sort(key=lambda game: (-game.score, -game.projection_ratio, -game.recent_daily, str(game.game_id)))
-    if not candidates:
-        return []
-
-    cutoff = max(SCORE_THRESHOLD, candidates[0].score - 0.22)
-    ranked: list[Any] = []
-    seen: set[str] = set()
-    for game in candidates:
-        if game.score < cutoff or len(ranked) >= MAX_OUTPUT:
-            break
-        key = str(game.game_id)
-        if key in seen:
+            visits = int(g.get("visits") or 0)
+        except Exception:
             continue
-        seen.add(key)
-        ranked.append(game.game_id)
-    return ranked
-
-
-def rank_snapshot(data: Any) -> list[Any]:
-    if isinstance(data, dict):
-        games = data.get("games", [])
-    elif isinstance(data, list):
-        games = data
-    else:
-        games = []
-    if not isinstance(games, list):
+        if visits < LIMIT and isinstance(g.get("id"), str):
+            eligible.append(g)
+    if not eligible:
         return []
-    return rank_games([game for game in games if isinstance(game, dict)])
+    fav_rates = []
+    sessions = []
+    for g in eligible:
+        v = int(g.get("visits") or 0)
+        if v > 0:
+            fav_rates.append(float(g.get("favorites") or 0) / v)
+        sessions.append(float(g.get("avg_session_min") or 0.0))
+    fav_med = median(fav_rates)
+    sess_med = median(sessions)
+    drift = platform_drift(games)
+    if drift > 0.25:
+        min_ratio, max_picks = 0.85, 10
+    elif drift > -0.05:
+        min_ratio, max_picks = 0.95, 8
+    elif drift > -0.35:
+        min_ratio, max_picks = 1.05, 4
+    else:
+        min_ratio, max_picks = 1.2, 3
+    scored = []
+    for g in eligible:
+        f = features(g)
+        if f is None or f["level"] < 80:
+            continue
+        total, q = project(g, f, fav_med, sess_med)
+        ratio = total / TARGET
+        if ratio < min_ratio:
+            continue
+        if f["sustained"] < 0.95 and f["slope"] < 0.02:
+            continue
+        if f["spike_share"] > 0.4 and f["fade"] < 0.75:
+            continue
+        score = math.log(ratio) + 0.35 * clip(f["accel"], -0.2, 0.2) + 0.12 * math.log(max(f["sustained"], 0.2)) + 0.05 * (q - 1.0)
+        scored.append((-score, g["id"]))
+    scored.sort()
+    return [gid for _, gid in scored[:max_picks]]
 
 
-def output_bytes(ranked: list[Any]) -> bytes:
-    return (json.dumps({"ranked": ranked}, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+def read_snapshot(path):
+    with open(path, "rb") as fh:
+        return json.loads(fh.read().decode("utf-8-sig"))
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = sys.argv[1:] if argv is None else argv
-    input_path = args[0] if len(args) >= 1 else "input.json"
-    output_path = args[1] if len(args) >= 2 else "output.json"
+def write_answer(path, ranked):
+    text = json.dumps({"ranked": ranked}, separators=(",", ":")) + "\n"
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
 
-    with open(input_path, "r", encoding="utf-8-sig") as fh:
-        data = json.load(fh)
-    ranked = rank_snapshot(data)
-    with open(output_path, "wb") as fh:
-        fh.write(output_bytes(ranked))
+
+def main(argv):
+    if len(argv) >= 3:
+        write_answer(argv[2], rank_games(read_snapshot(argv[1])))
+        return 0
+    if os.path.exists("input.json"):
+        write_answer("output.json", rank_games(read_snapshot("input.json")))
+        return 0
+    in_dir = "/input"
+    if os.path.isdir(in_dir):
+        names = sorted(n for n in os.listdir(in_dir) if n.endswith(".in"))
+        if names:
+            for name in names:
+                ranked = rank_games(read_snapshot(os.path.join(in_dir, name)))
+                write_answer(os.path.join("/output", name[:-3] + ".out"), ranked)
+            return 0
+    write_answer("output.json", [])
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv))

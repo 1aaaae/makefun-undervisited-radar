@@ -1,43 +1,25 @@
-# Undervisited Radar
+# Undervisited Radar entry
 
-Offline Python program for the make.fun contest “Undervisited Radar: Rank the Next Roblox Breakout.”
+`main.py` reads a snapshot JSON file and writes `{"ranked":[...]}` with at most
+10 eligible game ids (visits under 25,000) predicted to pass 100,000 visits
+within 30 days.
 
-## Run
+Run with explicit paths:
 
-```bash
-python3 main.py
-```
-
-By default the program reads `input.json` and writes `output.json` in the working directory. Optional positional arguments override the paths:
-
-```bash
+```sh
 python3 main.py input.json output.json
 ```
 
-## Input and output
+With no arguments it reads `input.json` and writes `output.json` in the
+working directory; in the grader layout it reads `/input/<id>.in` and writes
+`/output/<id>.out`.
 
-Input is one JSON snapshot:
+The ranking projects each eligible game's next 30 days from its recent daily
+level and log-growth slope, discounted for one-day spikes and post-peak fades,
+with favorites rate and session length as staying-power signals. The platform
+drift of the whole snapshot sets how strict the pick threshold is, so weak
+weeks return few or no picks.
 
-```json
-{"snapshot_date":"2026-12-04","games":[{"id":"g123","name":"Example","creator":"creator","visits":12000,"favorites":800,"avg_session_min":18,"days_since_release":14,"daily_visits":[120,150,190,240,310,400,520,680,900,1200,1600,2100,2800,3700]}]}
-```
-
-Output is deterministic JSON with at most 10 ids:
-
-```json
-{"ranked":["g123"]}
-```
-
-Only games with `visits < 25000` are eligible.
-
-## Scoring
-
-The scorer estimates whether a game can exceed 100,000 visits within 30 days. It uses robust log-trend slope and acceleration from the 14 daily visit counts, recent-versus-baseline ratio, a 30-day projection, favorites/visits ratio, average session minutes, age since release, and penalties for one-day spikes and unstable volatility. Output length is adaptive: quiet or no-signal snapshots return an empty ranked list rather than a full ranking.
-
-## Tests
-
-```bash
-python3 -m unittest -v
-```
-
-The tests cover burst, quiet, and no-burst snapshots; the 25,000-visit limit; output schema and deterministic bytes; the 10-id cap; and file-based default and CLI paths.
+[![make.fun](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/1aaaae/makefun-undervisited-radar/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/leaderboard)
+[![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/1aaaae/makefun-undervisited-radar/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
